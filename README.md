@@ -71,8 +71,10 @@ and with every app minimised the desktop shows the newest snapshot instead of th
 wallpaper. Hiding and re-showing the app clears them, so the build patches the main
 process to do exactly that right after the window leaves fullscreen (600 ms and
 2.5 s later, as a single short blink). Mechanics: `app.asar` is repacked with that
-one chunk replaced, per-file integrity recomputed, and `ElectronAsarIntegrity` in
-`Info.plist` updated, all before signing. When a new Claude build no longer contains
+one chunk replaced, per-file integrity recomputed, `ElectronAsarIntegrity` in
+`Info.plist` updated, and the digest of that dict embedded in `Electron Framework`
+(Electron 39+) rewritten to match, all before signing. The anchor is matched as a
+pattern, so renamed minified variables between builds do not break it. When a new Claude build no longer contains
 the anchor the step prints `anchor not found` and the clone builds unpatched.
 `CLAUDE_ALT_NO_PATCH=1 claude-alt refresh <name>` builds without it on purpose.
 Already-running clone with ghosts on screen, no restart: hide and re-show it

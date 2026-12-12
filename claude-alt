@@ -28,6 +28,10 @@ SIGN_CN="Claude Alt Local Signing"
 # self-signed identity gives a DR of `identifier X and certificate root = H"..."`,
 # which survives rebuilds. Falls back to ad-hoc if the identity is absent.
 signing_id() {
+  # A machine whose login keychain is locked over SSH (the Mini) keeps the
+  # identity in its own keychain, unlocked here with a chmod-600 password file.
+  local kc="$HOME/Library/Keychains/claude-alt.keychain-db" pf="$HOME/.config/claude-alt/keychain.pass"
+  [ -f "$kc" ] && [ -f "$pf" ] && security unlock-keychain -p "$(cat "$pf")" "$kc" 2>/dev/null || true
   if security find-identity -p codesigning 2>/dev/null | grep -qF "\"$SIGN_CN\""; then
     printf '%s' "$SIGN_CN"
   else
@@ -74,7 +78,7 @@ app_of()  { printf '%s' "$DEST/Claude $(pretty "$1").app"; }
 prof_of() { printf '%s' "$SUPPORT/Claude-$(lname "$1")"; }
 # pgrep -f cannot read argv of hardened/Developer-ID-signed processes, so match
 # on the executable path as reported by ps instead.
-running_pid() { ps -eo pid=,command= | grep -F "$1" | grep -v grep | awk '{print $1}' | head -1; }
+running_pid() { ps -eo pid=,command= | grep -F "$1" | grep -v grep | awk '{print $1}' | head -1 || true; }
 is_running()  { [ -n "$(running_pid "$1")" ]; }
 
 ver_of()  { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$1/Contents/Info.plist" 2>/dev/null || echo "?"; }
@@ -157,14 +161,20 @@ patch_ghost_windows() {         # patch_ghost_windows <stage.app>
   [ -n "$PY" ] || { echo "  ghost-window patch: python3 not found — skipped"; return 0; }
   tmp="$(mktemp -d -t claudealt)"
   if hash="$("$PY" -I - "$asar" "$tmp/app.asar" <<'PYS'
-import sys, struct, json, hashlib
+import sys, struct, json, hashlib, re
 src, dst = sys.argv[1], sys.argv[2]
-ANCHOR = b'p.on("leave-full-screen",e)}p.webContents.on("before-input-event"'
-HOOK = (b'p.on("leave-full-screen",e)}'
-        b'p.on("leave-full-screen",(()=>{for(let e of[600,2500])setTimeout((()=>{try{'
-        b'p.isDestroyed()||!p.isVisible()||p.isMinimized()||p.isFullScreen()||'
-        b'(a.app.hide(),a.app.show(),a.app.focus({steal:!0}),p.focus())}catch{}}),e)}));'
-        b'p.webContents.on("before-input-event"')
+# The fullscreen listener of the main window, directly before its before-input-event
+# hook. Minified names change per build, so the window variable is captured and
+# electron is reached through require() instead of a bundled alias.
+ANCHOR = re.compile(rb'([\w$]+)\.on\("leave-full-screen",e\)\}'
+                    rb'(?=[^;]{0,400}?\1\.webContents\.on\("before-input-event")')
+def hook(m):
+    w = m.group(1)
+    return (m.group(0) +
+            w + b'.on("leave-full-screen",(()=>{for(let e of[600,2500])setTimeout((()=>{try{'
+            b'let A=require("electron").app;' +
+            w + b'.isDestroyed()||!' + w + b'.isVisible()||' + w + b'.isMinimized()||' + w + b'.isFullScreen()||'
+            b'(A.hide(),A.show(),A.focus({steal:!0}),' + w + b'.focus())}catch{}}),e)}));')
 BLOCK = 4 * 1024 * 1024
 with open(src, 'rb') as fh:
     p4, hdr_pickle = struct.unpack('<II', fh.read(8))
@@ -178,12 +188,12 @@ target = None
 for name, e in build.items():
     if name.endswith('.js') and 'files' not in e and not e.get('unpacked') and e['size'] > 1000000:
         off = int(e['offset']); chunk = data[off:off + e['size']]
-        if chunk.count(ANCHOR) == 1:
+        if len(ANCHOR.findall(chunk)) == 1:
             target = (e, chunk); break
 if not target:
     sys.exit(2)
 e, chunk = target
-new = chunk.replace(ANCHOR, HOOK, 1)
+new = ANCHOR.sub(hook, chunk, 1)
 e['size'] = len(new); e['offset'] = str(len(data))
 if 'integrity' in e:
     e['integrity'] = {'algorithm': 'SHA256', 'hash': hashlib.sha256(new).hexdigest(), 'blockSize': BLOCK,
@@ -200,6 +210,28 @@ PYS
     mv "$tmp/app.asar" "$asar"
     /usr/libexec/PlistBuddy -c "Set :ElectronAsarIntegrity:Resources/app.asar:hash $hash" "$P" \
       || die "could not update ElectronAsarIntegrity in Info.plist"
+    # Electron 39+ also embeds a digest of the whole ElectronAsarIntegrity dict
+    # in the framework binary (sentinel, used flag, version, sha256 over each
+    # sorted key + algorithm + hash) and refuses to start when Info.plist no
+    # longer matches it, so the digest is rewritten to the new dict.
+    "$PY" -I - "$P" "$stage/Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework" <<'PYD' \
+      || die "could not update the asar integrity digest in Electron Framework"
+import sys, hashlib, plistlib
+SENT = b'AGbevlPCksUGKNL8TSn7wGmJEuJsXb2A'
+with open(sys.argv[1], 'rb') as fh:
+    d = plistlib.load(fh)['ElectronAsarIntegrity']
+dig = hashlib.sha256(''.join(k + d[k]['algorithm'] + d[k]['hash'] for k in sorted(d)).encode()).digest()
+with open(sys.argv[2], 'r+b') as fh:
+    data = fh.read()
+    i = data.find(SENT)
+    while i != -1:
+        j = i + len(SENT)
+        if data[j] == 1:                      # digest in use
+            if data[j + 1] != 1:
+                sys.exit('unknown integrity digest version %d' % data[j + 1])
+            fh.seek(j + 2); fh.write(dig)
+        i = data.find(SENT, j)
+PYD
     echo "  ghost-window patch applied (asar header $hash)"
   else
     echo "  ghost-window patch: anchor not found in v$(ver_of "$stage") — skipped (report it)"
